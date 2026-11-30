@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>扫码批次 UDP 隧道联调台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div>
+    <h1>扫码批次 · UDP 隧道联调台</h1>
+    <p class="sub">扫码端 → 隧道 → 分拣中心 · 探包 / 分包 / 回执 / 补发</p>
+  </div>
+  <div class="status-chip" id="status-chip">
+    <span class="dot" id="status-dot"></span>
+    <span id="status-label">待机</span>
+  </div>
+</header>
+
+<main>
+  <section class="panel controls">
+    <div class="panel-head">
+      <h2>操作</h2>
+      <span class="hint" id="batch-hint">尚未启动批次</span>
+    </div>
+    <div class="row">
+      <label>样例批次记录数
+        <input type="number" id="batch-size" min="1" max="120" value="24">
+      </label>
+      <button id="btn-start" class="primary">启动样例批次</button>
+      <button id="btn-reset" class="ghost">重置全部</button>
+    </div>
+    <p class="hint">
+      每条隧道至少能装下单条记录（记录线长 <span id="record-wire">—</span> B）。
+      超限数据包由隧道静默丢弃；大包超时后，发送端会重新探测包长，只补发尚未确认的记录。
+    </p>
+  </section>
+
+  <section class="grid" id="tunnels"></section>
+
+  <section class="grid two">
+    <div class="panel">
+      <div class="panel-head">
+        <h2>发送端</h2>
+        <span class="hint">当前确认包长与进度</span>
+      </div>
+      <div class="metrics" id="sender-metrics"></div>
+      <h3 class="mini">本轮探包（<span id="probe-round">0</span> 轮）</h3>
+      <div class="probe-trace" id="probe-trace"></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <h2>分拣中心实收</h2>
+        <span class="hint" id="center-summary">0 条</span>
+      </div>
+      <div class="records" id="center-records"></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>暂扣区</h2>
+      <span class="hint">暂扣一条探包或数据回执，稍后放行</span>
+    </div>
+    <div class="held" id="held-list"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>事件日志</h2>
+      <span class="hint">最新在上</span>
+    </div>
+    <ul class="events" id="events"></ul>
+  </section>
+</main>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
