@@ -16,7 +16,15 @@ Design rules enforced here:
 * when a data packet times out, the sender re-probes and re-chunks only the
   records the centre has not confirmed yet;
 * the centre registers each (batch, record) at most once, even if a resend
-  arrives with different chunk boundaries.
+  arrives with different chunk boundaries;
+* the centre does not ack every datagram on its own: record ids arriving in
+  the same batch over the same tunnel are merged into one receipt, which is
+  handed to that tunnel within ``ACK_MERGE_WINDOW`` of the group's first
+  record.  The receipt is split against the ceiling in force at handover
+  time, so lowering the ceiling mid-merge never strands a waiting id;
+  retransmitted records are receipted again, a line switch still flushes the
+  group through the tunnel the data arrived on, and starting a new batch or
+  resetting discards receipts not yet handed to a tunnel.
 """
 
 from __future__ import annotations
@@ -55,6 +63,12 @@ SEND_GAP = 0.05
 ACK_WAIT = 0.45
 MAX_WAVES = 8
 EVENT_LIMIT = 160
+#: The centre hands a merged receipt to the tunnel within this many seconds
+#: of the group's first record arriving.
+ACK_MERGE_WINDOW = 0.120
+#: Scheduling headroom so the handover lands strictly inside the window even
+#: with event-loop jitter.
+ACK_FLUSH_MARGIN = 0.005
 
 STATUS_LABELS = {
     "idle": "待机",
@@ -154,6 +168,10 @@ class Simulation:
         self.center_packets = 0
         self.center_duplicates = 0
         self.center_bad_packets = 0
+        # Merged receipts waiting to be handed to a tunnel, keyed by
+        # (batch_id, tunnel key): {"ids": set[int], "first": monotonic,
+        # "timer": TimerHandle | None}.
+        self._ack_groups: dict[tuple[int, str], dict] = {}
 
         # internal async state
         self._task: Optional[asyncio.Task] = None
@@ -178,6 +196,10 @@ class Simulation:
             )
 
     def close(self) -> None:
+        # Stop a still-running batch/probe task before tearing down the
+        # sockets, so nothing is left pending on the loop.
+        with contextlib.suppress(Exception):
+            self.runtime.submit(self._stop_task(), timeout=2.0)
         self.edge.close()
         for tunnel in self.tunnels.values():
             if tunnel.center_probe is not None:
@@ -333,18 +355,108 @@ class Simulation:
                     f"{tunnel.name}：中心收到批 {packet.batch_id} 数据包，"
                     f"新登记 {registered} 条，重复忽略 {duplicates} 条",
                 )
-            ack = wire.DataAck(
-                packet.batch_id,
-                tuple(sorted(r.record_id for r in packet.records)),
+            # Every record id in the datagram — newly registered or a
+            # retransmission — joins the merged receipt pending for this
+            # (batch, tunnel); retransmitted records are receipted again.
+            if packet.records:
+                self._merge_ack_ids(
+                    tunnel,
+                    packet.batch_id,
+                    [r.record_id for r in packet.records],
+                )
+
+    # --------------------------- merged receipts --------------------------- #
+
+    @staticmethod
+    def _ack_capacity(limit: int) -> int:
+        """Record ids one receipt datagram can carry under ``limit`` bytes."""
+        return max(1, (limit - wire.DATA_ACK_HEADER.size) // wire.RECORD_ID.size)
+
+    def _merge_ack_ids(self, tunnel: Tunnel, batch_id: int, record_ids) -> None:
+        """Add record ids to the pending merged receipt for (batch, tunnel).
+
+        The group is handed to the tunnel within :data:`ACK_MERGE_WINDOW` of
+        its first record, and it always leaves through the tunnel the data
+        arrived on — even if the active line has switched since.
+        """
+        key = (batch_id, tunnel.key)
+        group = self._ack_groups.get(key)
+        if group is None:
+            group = {"ids": set(), "first": time.monotonic(), "timer": None}
+            self._ack_groups[key] = group
+            # Thread-safe: _on_data runs on the loop thread, but the public
+            # API can reach this from any thread.
+            self.runtime.call(self._arm_ack_timer, key)
+        group["ids"].update(record_ids)
+
+    def _arm_ack_timer(self, key: tuple[int, str]) -> None:
+        with self.lock:
+            group = self._ack_groups.get(key)
+            if group is None or group["timer"] is not None:
+                return
+            # Flush ahead of first-record + window by a small margin, so the
+            # handover lands strictly inside ACK_MERGE_WINDOW.
+            delay = max(
+                0.0,
+                ACK_MERGE_WINDOW - ACK_FLUSH_MARGIN - (time.monotonic() - group["first"]),
+            )
+            group["timer"] = self.runtime.loop.call_later(
+                delay, self._flush_ack_group, key
             )
 
-        self._transmit(
-            tunnel.center_data,
-            tunnel,
-            ack.encode(),
-            self.edge.port,
-            "data_ack",
-        )
+    def _flush_ack_group(self, key: tuple[int, str]) -> None:
+        """Hand one (batch, tunnel) merged receipt to its tunnel.
+
+        The datagrams are split against the ceiling in force *right now*, so
+        a ceiling lowered while the group was merging never strands a waiting
+        record id: every id still leaves in a receipt that fits.  A hold arms
+        against exactly one packaged receipt, so only the first datagram of
+        the flush can be parked.
+        """
+        with self.lock:
+            group = self._ack_groups.pop(key, None)
+            if group is None:
+                return
+            timer = group["timer"]
+            if timer is not None:
+                timer.cancel()
+            ids = sorted(group["ids"])
+            if not ids:
+                return
+            batch_id, tunnel_key = key
+            tunnel = self.tunnels.get(tunnel_key)
+            if tunnel is None or tunnel.center_data is None:
+                return
+            capacity = self._ack_capacity(tunnel.limit)
+            parts = [
+                tuple(ids[i : i + capacity]) for i in range(0, len(ids), capacity)
+            ]
+            self._event(
+                "ok",
+                f"{tunnel.name}：批 {batch_id} 合并回执 {len(ids)} 条记录号，"
+                f"按当前上限 {tunnel.limit}B 分 {len(parts)} 份交给隧道",
+            )
+            payloads = [wire.DataAck(batch_id, part).encode() for part in parts]
+        for payload in payloads:
+            self._transmit(
+                tunnel.center_data, tunnel, payload, self.edge.port, "data_ack"
+            )
+
+    def _clear_pending_acks(self) -> int:
+        """Discard merged receipts not yet handed to a tunnel.
+
+        Returns the number of waiting record ids dropped.  Used when a new
+        batch starts and on reset: stale receipts must never reach the wire.
+        The flush callback tolerates the missing group, so a timer that
+        still fires afterwards is a no-op.
+        """
+        dropped = sum(len(group["ids"]) for group in self._ack_groups.values())
+        for group in self._ack_groups.values():
+            timer = group["timer"]
+            if timer is not None:
+                timer.cancel()
+        self._ack_groups.clear()
+        return dropped
 
     # ----------------------------- ack handling ---------------------------- #
 
@@ -724,6 +836,7 @@ class Simulation:
             self.center_duplicates = 0
             self.center_bad_packets = 0
             self._held.clear()
+            dropped_acks = self._clear_pending_acks()
             self._probe_results.clear()
             self._probe_awaiting = False
             self._probe_current = None
@@ -733,6 +846,11 @@ class Simulation:
                 tunnel.hold_data_ack = False
             self._wake.clear()
             self._event("info", "已重置：记录、暂扣与统计清空，隧道上限保留")
+            if dropped_acks:
+                self._event(
+                    "warn",
+                    f"重置：丢弃 {dropped_acks} 条尚未交给隧道的旧回执",
+                )
 
     # ------------------------------ public api ----------------------------- #
 
@@ -754,12 +872,22 @@ class Simulation:
             self.data_acks_received = 0
             self.probe_round = 0
             self.probe_trace = []
+            # Receipts of the previous batch that never reached a tunnel are
+            # discarded, and the per-batch centre counters start over.
+            dropped_acks = self._clear_pending_acks()
+            self.center_packets = 0
+            self.center_duplicates = 0
             self.status = "probing"
             self._event(
                 "info",
                 f"启动样例批次 #{batch_id}：{size} 条记录，经"
                 f"{self.tunnels[self.active_tunnel].name}发送",
             )
+            if dropped_acks:
+                self._event(
+                    "warn",
+                    f"启动新批次：丢弃 {dropped_acks} 条尚未交给隧道的旧回执",
+                )
         self.runtime.schedule(self._begin_batch(batch_id))
         return batch_id
 
@@ -904,6 +1032,9 @@ class Simulation:
                     "packets": self.center_packets,
                     "duplicates": self.center_duplicates,
                     "bad_packets": self.center_bad_packets,
+                    "pending_ack_ids": sum(
+                        len(g["ids"]) for g in self._ack_groups.values()
+                    ),
                 },
                 "held": [
                     {
@@ -924,5 +1055,6 @@ class Simulation:
                     "default_batch": DEFAULT_BATCH_SIZE,
                     "max_batch": MAX_BATCH_SIZE,
                     "record_wire": MAX_RECORD_WIRE,
+                    "ack_window_ms": int(ACK_MERGE_WINDOW * 1000),
                 },
             }

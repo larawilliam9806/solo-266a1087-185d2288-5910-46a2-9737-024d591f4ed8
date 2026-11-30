@@ -35,6 +35,7 @@ class Runtime:
         asyncio.set_event_loop(self.loop)
         self.loop.call_soon(self._ready.set)
         self.loop.run_forever()
+        self.loop.close()
 
     def start(self) -> None:
         self._thread.start()
@@ -105,8 +106,9 @@ class Endpoint:
 
     def send(self, payload: bytes, port: int, host: str = "127.0.0.1") -> None:
         def _send() -> None:
-            if self.transport is not None:
-                self.transport.sendto(payload, (host, port))
+            transport = self.transport
+            if transport is not None and not transport.is_closing():
+                transport.sendto(payload, (host, port))
 
         self.runtime.call(_send)
 

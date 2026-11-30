@@ -84,6 +84,7 @@ function tunnelCard(t, state) {
       <div class="stat"><div class="k">超限丢弃</div><div class="v">${(stats.probe_dropped || 0) + (stats.data_dropped || 0)}</div></div>
       <div class="stat"><div class="k">数据包收到</div><div class="v">${stats.data_received || 0}</div></div>
       <div class="stat"><div class="k">新登记记录</div><div class="v">${stats.records_registered || 0}</div></div>
+      <div class="stat"><div class="k">数据回执发出</div><div class="v">${stats.data_ack_sent || 0}</div></div>
       <div class="stat"><div class="k">暂扣中</div><div class="v">${t.held}</div></div>
     </div>
   </div>`;
@@ -142,7 +143,7 @@ function senderMetrics(s) {
       <div class="v">${s.stale_probe_acks}</div>
     </div>
     <div class="metric">
-      <div class="k">数据回执</div>
+      <div class="k">实收数据回执（本批）</div>
       <div class="v">${s.data_acks}</div>
     </div>`;
 }
@@ -169,7 +170,8 @@ function renderSender(state) {
 function renderCenter(state) {
   const c = state.center;
   $("#center-summary").textContent =
-    `${c.unique_records} 条唯一记录 · 收到 ${c.packets} 包 · 重复 ${c.duplicates}`;
+    `本批实收数据包 ${c.packets} · 唯一记录 ${c.unique_records} 条 · 重复 ${c.duplicates}` +
+    ` · 待合并回执 ${c.pending_ack_ids || 0} 条`;
   const host = $("#center-records");
   if (!c.records.length) {
     host.innerHTML = `<div class="empty">中心尚未收到记录</div>`;

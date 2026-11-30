@@ -15,6 +15,12 @@ kind   payload
 A probe is padded to the exact length being tested, so the accepted length in
 the ack is the real number of bytes that crossed the tunnel.
 
+Data acks are **merged receipts**: the centre collects the record ids of one
+batch arriving over one tunnel and hands the group to that tunnel within
+120 ms of the group's first record, splitting the id list into as many
+datagrams as the ceiling in force at handover requires.  The wire format
+itself is unchanged — one datagram still carries one id list.
+
 A datagram is **silently dropped** by a tunnel when its total size exceeds the
 tunnel's configured payload ceiling (``limit``).  There is no fragmentation on
 the wire; the sender is the only place where re-chunking happens.

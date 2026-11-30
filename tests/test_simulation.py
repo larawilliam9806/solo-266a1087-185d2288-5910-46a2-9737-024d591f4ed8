@@ -188,6 +188,97 @@ class SimulationTest(unittest.TestCase):
             for p in packets:
                 self.assertLessEqual(simmod.wire.packet_size(p), limit)
 
+    # ----------------------- merged receipts ---------------------------- #
+
+    def test_merged_receipts_at_160B_confirm_all_with_at_most_half_acks(self):
+        # 全程 160B 主隧道、不暂扣：24 条样例记录全部确认，且发送端实收
+        # 回执数不超过中心实收数据包数的一半。
+        self.sim.set_limit("primary", 160)
+        self.sim.start_batch(24)
+        wait_for(lambda: self.snap()["sender"]["status"] == "done", timeout=25)
+
+        s = self.snap()
+        self.assertEqual(s["sender"]["confirmed"], 24)
+        self.assertEqual(s["center"]["unique_records"], 24)
+        self.assertEqual(s["center"]["pending_ack_ids"], 0)
+        packets = s["center"]["packets"]
+        acks = s["sender"]["data_acks"]
+        self.assertEqual(packets, 8)  # 160B 每包装 3 条记录
+        self.assertGreater(acks, 0)
+        self.assertLess(acks, packets)  # 回执确实被合并了
+        self.assertLessEqual(acks * 2, packets)
+
+    def test_limit_lowered_during_merge_still_receipts_every_waiting_id(self):
+        sim = self.sim
+        sim.set_limit("primary", 160)
+        sent = []
+        original = sim._transmit
+
+        def spy(endpoint, tunnel, payload, dest_port, kind):
+            if kind == "data_ack":
+                sent.append(bytes(payload))
+            return original(endpoint, tunnel, payload, dest_port, kind)
+
+        sim._transmit = spy
+        primary = sim.tunnels["primary"]
+        ids = list(range(1, 31))  # 30 个记录号：160B 下本可装成一份回执
+        with sim.lock:
+            sim._merge_ack_ids(primary, 9, ids)
+        # 合并期间调低上限：回执交给隧道时必须按新上限拆分。
+        sim.set_limit("primary", simmod.MIN_LIMIT)
+        with sim.lock:
+            sim._flush_ack_group((9, "primary"))
+
+        self.assertGreater(len(sent), 1)
+        for payload in sent:
+            self.assertLessEqual(len(payload), simmod.MIN_LIMIT)
+        got = []
+        for payload in sent:
+            got.extend(simmod.wire.decode(payload).record_ids)
+        self.assertEqual(sorted(got), ids)
+
+    def test_pending_receipt_flushes_on_arrival_tunnel_after_switch(self):
+        sim = self.sim
+        seen = []
+        original = sim._transmit
+
+        def spy(endpoint, tunnel, payload, dest_port, kind):
+            if kind == "data_ack":
+                seen.append(tunnel.key)
+            return original(endpoint, tunnel, payload, dest_port, kind)
+
+        sim._transmit = spy
+        primary = sim.tunnels["primary"]
+        with sim.lock:
+            sim._merge_ack_ids(primary, 7, [1, 2, 3])
+            sim.active_tunnel = "backup"  # 切线发生在回执交给隧道之前
+            sim._flush_ack_group((7, "primary"))
+        self.assertEqual(seen, ["primary"])
+
+    def test_start_batch_clears_receipts_not_yet_handed_to_tunnel(self):
+        sim = self.sim
+        with sim.lock:
+            sim.center_packets = 5
+            sim._merge_ack_ids(sim.tunnels["primary"], sim.batch_id, [1, 2])
+        self.assertEqual(self.snap()["center"]["pending_ack_ids"], 2)
+
+        sim.start_batch(4)
+        s = self.snap()
+        self.assertEqual(s["center"]["pending_ack_ids"], 0)
+        self.assertEqual(s["center"]["packets"], 0)  # 本批计数重新开始
+        # 新批次在清掉旧回执后仍能正常跑完。
+        wait_for(lambda: self.snap()["sender"]["status"] == "done", timeout=20)
+        self.assertEqual(self.snap()["sender"]["confirmed"], 4)
+
+    def test_reset_clears_receipts_not_yet_handed_to_tunnel(self):
+        sim = self.sim
+        with sim.lock:
+            sim._merge_ack_ids(sim.tunnels["primary"], 3, [1, 2, 3])
+        self.assertEqual(self.snap()["center"]["pending_ack_ids"], 3)
+
+        sim.reset()
+        wait_for(lambda: self.snap()["center"]["pending_ack_ids"] == 0)
+
 
 class ProtocolTest(unittest.TestCase):
     def test_roundtrip_all_packet_types(self):
